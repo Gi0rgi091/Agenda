@@ -12,7 +12,7 @@ nav{display:flex;gap:4px;position:sticky;top:0;background:var(--bg);padding:10px
 button,input,select,textarea{font:inherit;color:inherit;background:var(--sf);border:1px solid var(--ln);border-radius:8px;padding:6px 10px}
 button{cursor:pointer}
 button.on{background:var(--ac);color:#fff;border-color:var(--ac)}
-nav button{flex:1}
+nav button{flex:1;padding:6px 2px;font-size:13px}
 .bar,.pal,.row{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0;align-items:center}
 .chip{border-left:6px solid var(--k)}
 .chip.on{background:var(--k);color:#fff;border-color:var(--k)}
@@ -66,6 +66,7 @@ async function pull(){
   else if(data&&data.data)S=Object.assign({plan:{},real:{},tasks:[],diary:[],events:[]},data.data);
   else push();
   render();
+  loadShared().then(render);
 }
 async function auth(w){
   if(w=='lo'){await sb.auth.signOut();user=null;render();return}
@@ -81,6 +82,73 @@ const E=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"
 const bg=v=>!v||!v.length?'':v.length==1?C[v[0]]:`linear-gradient(90deg,${C[v[0]]} 50%,${C[v[1]]} 50%)`;
 const tot=m=>{const t={};for(const k in S[m]){const v=S[m][k];v.forEach(c=>t[c]=(t[c]||0)+1/v.length)}return t};
 const f=n=>(Math.round(n*10)/10).toString().replace('.',',');
+
+/* ===== Tareas compartidas (grupo + turnos rotativos) ===== */
+let G={g:null,m:[],t:[]},gmsg='';
+const ymd=d=>d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+const nm=u=>u==(user&&user.id)?'Tú':((G.m.find(x=>x.user_id==u)||{}).email||'—').split('@')[0];
+function turns(t,n=4){
+  const s=new Date(t.start_date+'T00:00'),step=7*t.every_weeks,out=[];
+  const today=new Date();today.setHours(0,0,0,0);
+  let i=Math.max(0,Math.floor((today-s)/864e5/step));
+  for(;out.length<n&&t.rotation.length;i++){
+    const d=new Date(s);d.setDate(d.getDate()+i*step);
+    if(d<today)continue;
+    const k=ymd(d);out.push({k,d,u:t.overrides[k]||t.rotation[i%t.rotation.length]});
+  }
+  return out;
+}
+async function loadShared(){
+  if(!sb||!user)return;
+  const gs=(await sb.from('groups').select('*').limit(1)).data;
+  G={g:gs&&gs[0]||null,m:[],t:[]};
+  if(G.g){
+    G.m=(await sb.from('group_members').select('*').eq('group_id',G.g.id)).data||[];
+    G.t=(await sb.from('shared_tasks').select('*').eq('group_id',G.g.id)).data||[];
+  }
+}
+async function hog(id,el){
+  gmsg='';
+  try{
+    if(id=='gc'){const r=await sb.rpc('create_group',{n:$('#gn').value.trim()||'Casa'});if(r.error)throw r.error}
+    else if(id=='gm'){
+      const r=await sb.rpc('add_member',{gid:G.g.id,em:$('#ge').value.trim()});if(r.error)throw r.error;
+      const ms=(await sb.from('group_members').select('user_id').eq('group_id',G.g.id)).data||[];
+      for(const t of G.t){
+        const ro=t.rotation.concat(ms.map(m=>m.user_id).filter(u=>!t.rotation.includes(u)));
+        if(ro.length!=t.rotation.length)await sb.from('shared_tasks').update({rotation:ro}).eq('id',t.id);
+      }
+    }
+    else if(id=='gt'){
+      const title=$('#gtt').value.trim(),d=$('#gtd').value;
+      if(!title||!d){gmsg='Pon un título y la fecha de la primera vez.';return render()}
+      const ro=[user.id,...G.m.map(m=>m.user_id).filter(u=>u!=user.id)];
+      const r=await sb.from('shared_tasks').insert({group_id:G.g.id,title,start_date:d,every_weeks:Math.max(1,+$('#gtw').value||1),rotation:ro});
+      if(r.error)throw r.error;
+    }
+    else if(id=='gx'){await sb.from('shared_tasks').delete().eq('id',el.dataset.gx)}
+    else if(id=='sw'){
+      const[tid,k]=el.dataset.sw.split('|'),t=G.t.find(x=>x.id==tid),cur=turns(t,12).find(r=>r.k==k).u;
+      const nx=t.rotation[(t.rotation.indexOf(cur)+1)%t.rotation.length];
+      await sb.from('shared_tasks').update({overrides:{...t.overrides,[k]:nx}}).eq('id',tid);
+    }
+  }catch(e){gmsg=e.message}
+  await loadShared();render();
+}
+function hogar(){
+  if(!sb)return'<div class="card">Las tareas compartidas necesitan Supabase configurado.</div>';
+  if(!G.g)return`<div class="card"><h3>Crea un grupo</h3><input type="text" id="gn" placeholder="Nombre (ej. Casa)"><div class="row"><button id="gc" class="on">Crear grupo</button></div>${gmsg?`<p>${E(gmsg)}</p>`:''}</div>`;
+  let h=`<div class="card"><h3>${E(G.g.name)}</h3><div class="mu">Miembros: ${G.m.map(m=>E(m.email)).join(', ')}</div>
+  <div class="row"><input type="text" id="ge" placeholder="Email de la otra persona (ya con cuenta)" style="flex:1"><button id="gm">Añadir</button></div>${gmsg?`<p>${E(gmsg)}</p>`:''}</div>
+  <div class="card"><input type="text" id="gtt" placeholder="Tarea conjunta (ej. Poner la lavadora)">
+  <div class="row"><input type="date" id="gtd"><label class="mu">cada <input type="number" id="gtw" value="1" min="1" style="width:60px"> semana(s)</label><button id="gt" class="on">Añadir</button></div>
+  <div class="mu">El primer turno es tuyo y luego se alterna.</div></div>`;
+  G.t.forEach(t=>{
+    h+=`<div class="card"><b>${E(t.title)}</b><button data-gx="${t.id}" style="float:right">×</button><div class="mu">cada ${t.every_weeks} sem.</div>`
+    +turns(t).map(r=>`<div class="it"><span>${r.d.toLocaleDateString('es',{weekday:'short',day:'numeric',month:'short'})}</span><b>${E(nm(r.u))}</b><button data-sw="${t.id}|${r.k}">Cambiar</button></div>`).join('')+'</div>';
+  });
+  return h;
+}
 
 function nextOcc(e,from=new Date()){
   let d=new Date(e.start);
@@ -202,13 +270,15 @@ function render(){
     ${amsg?`<p>${E(amsg)}</p>`:''}</div>`;
     return;
   }
-  $('#nav').innerHTML=[['sem','Semana'],['mat','Prioridades'],['dia','Diario'],['cha','Añadir']].map(([k,n])=>`<button data-t="${k}" class="${tab==k?'on':''}">${n}</button>`).join('');
-  $('#app').innerHTML={sem:semana,mat:matriz,dia:diario,cha:chat}[tab]();
+  $('#nav').innerHTML=[['sem','Semana'],['mat','Prioridades'],['dia','Diario'],['cha','Añadir'],['hog','Casa']].map(([k,n])=>`<button data-t="${k}" class="${tab==k?'on':''}">${n}</button>`).join('');
+  $('#app').innerHTML={sem:semana,mat:matriz,dia:diario,cha:chat,hog:hogar}[tab]();
 }
 document.addEventListener('click',ev=>{
   const g=ev.target,a=k=>g.dataset[k];
   if(['li','su','lo'].includes(g.id)){auth(g.id);return}
-  if(a('t'))tab=a('t');
+  const hid=['gc','gm','gt'].includes(g.id)?g.id:a('gx')?'gx':a('sw')?'sw':null;
+  if(hid){hog(hid,g);return}
+  if(a('t')){tab=a('t');if(tab=='hog'){loadShared().then(render)}}
   else if(a('m'))mode=a('m');
   else if(a('c'))cat=a('c');
   else if(a('k')){
